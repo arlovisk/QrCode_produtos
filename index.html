@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mapa SVG - teste</title>
+  <style>
+    body { font-family: sans-serif; padding: 16px; }
+    .wrap { display: grid; gap: 12px; max-width: 1000px; }
+    svg { width: 100%; height: auto; border: 1px solid #ddd; border-radius: 8px; cursor: grab; }
+    svg.dragging { cursor: grabbing; }
+    .aisle { cursor: pointer; transition: 150ms; }
+    /* destaque visual principal é a seta; aqui deixamos sem efeito aparente */
+    .highlight { fill: transparent; stroke: none; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input, select, button, label { padding: 4px 6px; }
+
+    /* Modal de produtos */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+    .modal {
+      background: #fff;
+      border-radius: 8px;
+      padding: 16px 20px;
+      max-width: 420px;
+      width: 92%;
+      max-height: 80vh;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .modal-header h2 {
+      margin: 0;
+      font-size: 18px;
+    }
+    .modal-body {
+      margin-top: 8px;
+      overflow-y: auto;
+      max-height: 60vh;
+    }
+    .produto {
+      border-bottom: 1px solid #eee;
+      padding: 6px 0;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 14px;
+    }
+    .produto:last-child { border-bottom: none; }
+    .produto-nome { font-weight: 500; }
+    .produto-preco {
+      white-space: nowrap;
+      color: #0a7;
+      font-weight: 600;
+    }
+    .btn-fechar {
+      border: none;
+      background: #eee;
+      padding: 4px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <select id="produto">
+        <option value="setor-boys">Boys</option>
+        <option value="setor-girls">Girls</option>
+        <option value="setor-domestics">Domestics</option>
+        <option value="setor-health">Health &amp; Beauty</option>
+      </select>
+      <button id="btn" type="button">Destacar</button>
+
+      <!-- Controles de calibração (uso do administrador) -->
+      <span id="admin-tools">
+        <label>
+          <input type="checkbox" id="calibra-seta" />
+          Calibrar seta
+        </label>
+        <label>
+          <input type="checkbox" id="calibra-area" />
+          Calibrar área
+        </label>
+        <button id="btn-exportar" type="button">Exportar JSON</button>
+      </span>
+
+      <span id="status"></span>
+    </div>
+
+    <!-- MAPA SVG com imagem de fundo (mapa.jpg na mesma pasta) -->
+    <svg viewBox="0 0 1000 700" aria-label="Mapa da loja">
+      <g id="map-inner">
+        <!-- imagem do mapa -->
+        <image href="mapa.jpg" x="0" y="0" width="1000" height="700" />
+
+        <!-- Áreas clicáveis (serão refinadas pela calibração) -->
+        <rect class="aisle" id="setor-boys" x="340" y="330" width="330" height="70" fill="transparent" />
+        <rect class="aisle" id="setor-girls" x="340" y="410" width="330" height="70" fill="transparent" />
+        <rect class="aisle" id="setor-domestics" x="650" y="260" width="250" height="130" fill="transparent" />
+        <rect class="aisle" id="setor-health" x="570" y="500" width="320" height="110" fill="transparent" />
+
+        <!-- seta de destaque (reposicionada via JS) -->
+        <g id="pointer" style="display:none">
+          <line x1="0" y1="0" x2="0" y2="30" stroke="#ff0000" stroke-width="3" />
+          <polygon points="-6,30 6,30 0,40" fill="#ff0000" />
+        </g>
+      </g>
+    </svg>
+  </div>
+
+  <!-- Modal de produtos -->
+  <div id="modal-backdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-titulo">Setor</h2>
+        <button type="button" class="btn-fechar" id="modal-fechar">Fechar</button>
+      </div>
+      <div class="modal-body" id="modal-body">
+        <!-- itens serão inseridos via JS -->
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const status = document.getElementById("status");
+    const btn = document.getElementById("btn");
+    const select = document.getElementById("produto");
+    const pointerEl = document.getElementById("pointer");
+    const adminTools = document.getElementById("admin-tools");
+    const calibraSeta = document.getElementById("calibra-seta");
+    const calibraArea = document.getElementById("calibra-area");
+    const btnExportar = document.getElementById("btn-exportar");
+
+    const modalBackdrop = document.getElementById("modal-backdrop");
+    const modalTitulo = document.getElementById("modal-titulo");
+    const modalBody = document.getElementById("modal-body");
+    const modalFechar = document.getElementById("modal-fechar");
+
+    const svg = document.querySelector("svg");
+    const mapInner = document.getElementById("map-inner");
+
+    const produtosPorSetor = {
+      "setor-boys": [
+        { nome: "Camiseta infantil estampada", preco: "R$ 49,90" },
+        { nome: "Bermuda jeans menino", preco: "R$ 79,90" },
+        { nome: "Tênis esportivo infantil", preco: "R$ 129,90" }
+      ],
+      "setor-girls": [
+        { nome: "Vestido floral infantil", preco: "R$ 89,90" },
+        { nome: "Legging básica menina", preco: "R$ 39,90" }
+      ],
+      "setor-domestics": [
+        { nome: "Jogo de cama casal", preco: "R$ 159,90" },
+        { nome: "Toalha de banho premium", preco: "R$ 49,90" }
+      ],
+      "setor-health": [
+        { nome: "Shampoo linha X", preco: "R$ 24,90" },
+        { nome: "Creme hidratante 400ml", preco: "R$ 29,90" },
+        { nome: "Sabonete líquido", preco: "R$ 14,90" }
+      ]
+    };
+
+    const nomesSetor = {
+      "setor-boys": "Boys",
+      "setor-girls": "Girls",
+      "setor-domestics": "Domestics",
+      "setor-health": "Health & Beauty"
+    };
+
+    // ----- Modo admin vs modo cliente -----
+    const params = new URLSearchParams(window.location.search);
+    const isAdmin = params.get("admin") === "1";
+
+    if (!isAdmin) {
+      if (adminTools) adminTools.style.display = "none";
+      if (calibraSeta) calibraSeta.checked = false;
+      if (calibraArea) calibraArea.checked = false;
+    }
+
+    // ----- Calibração (localStorage + export JSON) -----
+    const STORAGE_KEY = "mapaSetoresConfig";
+    let configSetores = {};
+
+    try {
+      configSetores = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    } catch {
+      configSetores = {};
+    }
+
+    function aplicarConfigSalva() {
+      Object.keys(configSetores).forEach(id => {
+        const cfg = configSetores[id];
+        if (!cfg || !cfg.rect) return;
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.setAttribute("x", cfg.rect.x);
+        el.setAttribute("y", cfg.rect.y);
+        el.setAttribute("width", cfg.rect.width);
+        el.setAttribute("height", cfg.rect.height);
+      });
+    }
+
+    aplicarConfigSalva();
+
+    function salvarConfig() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(configSetores));
+    }
+
+    if (isAdmin && btnExportar) {
+      btnExportar.addEventListener("click", () => {
+        const data = JSON.stringify(configSetores, null, 2);
+        const blob = new Blob([data], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "mapa-setores.json";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      });
+    }
+
+    function svgCoords(evt) {
+      const pt = svg.createSVGPoint();
+      pt.x = evt.clientX;
+      pt.y = evt.clientY;
+      const svgP = pt.matrixTransform(svg.getScreenCTM().inverse());
+      return { x: svgP.x, y: svgP.y };
+    }
+
+    // Calibração da área (retângulo) usa dois cliques
+    let primeiraQuina = null;
+
+    if (isAdmin) {
+      svg.addEventListener("click", (e) => {
+        if (!calibraSeta.checked && !calibraArea.checked) return;
+
+        const setorId = select.value;
+        if (!setorId) {
+          status.textContent = "Selecione um setor para calibrar.";
+          return;
+        }
+
+        const pos = svgCoords(e);
+        configSetores[setorId] = configSetores[setorId] || {};
+
+        if (calibraSeta.checked) {
+          configSetores[setorId].pointer = { x: pos.x, y: pos.y };
+          salvarConfig();
+
+          if (pointerEl) {
+            pointerEl.setAttribute("transform", `translate(${pos.x} ${pos.y})`);
+            pointerEl.style.display = "block";
+          }
+
+          status.textContent =
+            `Seta de ${nomesSetor[setorId] || setorId} calibrada.`;
+        }
+
+        if (calibraArea.checked) {
+          if (!primeiraQuina) {
+            primeiraQuina = pos;
+            status.textContent =
+              `1º ponto da área de ${nomesSetor[setorId] || setorId} salvo. Clique o 2º ponto.`;
+          } else {
+            const x = Math.min(primeiraQuina.x, pos.x);
+            const y = Math.min(primeiraQuina.y, pos.y);
+            const width = Math.abs(pos.x - primeiraQuina.x);
+            const height = Math.abs(pos.y - primeiraQuina.y);
+
+            configSetores[setorId].rect = { x, y, width, height };
+            salvarConfig();
+
+            const el = document.getElementById(setorId);
+            if (el) {
+              el.setAttribute("x", x);
+              el.setAttribute("y", y);
+              el.setAttribute("width", width);
+              el.setAttribute("height", height);
+            }
+
+            status.textContent =
+              `Área de ${nomesSetor[setorId] || setorId} calibrada e salva.`;
+            primeiraQuina = null;
+          }
+        }
+
+        e.stopPropagation();
+      });
+    }
+
+    // ----- Lógica de destaque + popup de produtos (uso normal) -----
+
+    function limparDestaque() {
+      document.querySelectorAll(".aisle").forEach(el =>
+        el.classList.remove("highlight")
+      );
+      if (pointerEl) {
+        pointerEl.style.display = "none";
+      }
+    }
+
+    function posicionarSeta(el, id) {
+      if (!pointerEl || !el) return;
+
+      let x;
+      let y;
+      const cfg = configSetores[id];
+
+      if (cfg && cfg.pointer) {
+        x = cfg.pointer.x;
+        y = cfg.pointer.y;
+      } else {
+        const box = el.getBBox();
+        x = box.x + box.width / 2;
+        y = box.y - 40;
+      }
+
+      pointerEl.setAttribute("transform", `translate(${x} ${y})`);
+      pointerEl.style.display = "block";
+    }
+
+    function abrirModalProdutos(idSetor) {
+      const lista = produtosPorSetor[idSetor] || [];
+
+      modalTitulo.textContent = nomesSetor[idSetor] || "Setor";
+      modalBody.innerHTML = "";
+
+      if (lista.length === 0) {
+        const p = document.createElement("p");
+        p.textContent = "Nenhum produto cadastrado para este setor.";
+        modalBody.appendChild(p);
+      } else {
+        lista.forEach(p => {
+          const row = document.createElement("div");
+          row.className = "produto";
+
+          const nome = document.createElement("span");
+          nome.className = "produto-nome";
+          nome.textContent = p.nome;
+
+          const preco = document.createElement("span");
+          preco.className = "produto-preco";
+          preco.textContent = p.preco;
+
+          row.appendChild(nome);
+          row.appendChild(preco);
+          modalBody.appendChild(row);
+        });
+      }
+
+      modalBackdrop.style.display = "flex";
+    }
+
+    function fecharModal() {
+      modalBackdrop.style.display = "none";
+    }
+
+    modalFechar.addEventListener("click", fecharModal);
+    modalBackdrop.addEventListener("click", (e) => {
+      if (e.target === modalBackdrop) fecharModal();
+    });
+
+    function destacar(id) {
+      limparDestaque();
+      const el = document.getElementById(id);
+      if (!el) {
+        status.textContent = "Não achei o id no SVG: " + id;
+        return;
+      }
+
+      el.classList.add("highlight");
+      posicionarSeta(el, id);
+
+      status.textContent = "Destacado: " + id;
+    }
+
+    // clique direto nas áreas do mapa (uso normal; não grava nada)
+    document.querySelectorAll(".aisle").forEach(el => {
+      el.addEventListener("click", () => {
+        if (isAdmin && (calibraSeta.checked || calibraArea.checked)) return;
+        const id = el.id;
+        destacar(id);
+        abrirModalProdutos(id);
+      });
+    });
+
+    // botão "Destacar" usa o valor do select
+    btn.addEventListener("click", () => {
+      const id = select.value;
+      destacar(id);
+      if (!(isAdmin && (calibraSeta.checked || calibraArea.checked))) {
+        abrirModalProdutos(id);
+      }
+    });
+
+    // inicia com o primeiro destacado
+    destacar(select.value);
+
+    // --- Pan & Zoom simples (tipo Maps 2D) ---
+    let scale = 1;
+    let translateX = 0;
+    let translateY = 0;
+    const minScale = 0.6;
+    const maxScale = 3;
+
+    function applyTransform() {
+      mapInner.setAttribute(
+        "transform",
+        `translate(${translateX} ${translateY}) scale(${scale})`
+      );
+    }
+
+    svg.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const direction = e.deltaY < 0 ? 1 : -1;
+      const factor = 0.1 * direction;
+      const newScale = Math.min(maxScale, Math.max(minScale, scale + factor));
+
+      if (newScale !== scale) {
+        scale = newScale;
+        applyTransform();
+      }
+    }, { passive: false });
+
+    let isPanning = false;
+    let startX = 0;
+    let startY = 0;
+
+    svg.addEventListener("mousedown", (e) => {
+      isPanning = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      svg.classList.add("dragging");
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!isPanning) return;
+      const dx = (e.clientX - startX);
+      const dy = (e.clientY - startY);
+      startX = e.clientX;
+      startY = e.clientY;
+      translateX += dx / scale;
+      translateY += dy / scale;
+      applyTransform();
+    });
+
+    window.addEventListener("mouseup", () => {
+      isPanning = false;
+      svg.classList.remove("dragging");
+    });
+
+    window.addEventListener("mouseleave", () => {
+      isPanning = false;
+      svg.classList.remove("dragging");
+    });
+  </script>
+</body>
+</html>
